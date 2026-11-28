@@ -53,7 +53,7 @@ class HistorySynchronizer:
         self.coverage = {}
         self._last_fetch = {}
         self._successful_refresh_at = {}
-        self._metadata_checked = set()
+        self._metadata_checked = {}
         self.rollovers = RolloverCalendars(provider, storage)
         self.rollover_adjustments = RolloverAdjustments(storage)
         if refresh_on_start:
@@ -130,13 +130,15 @@ class HistorySynchronizer:
         return {"size": info.st_size, "mtime_ns": info.st_mtime_ns}
 
     def get_provider_metadata(self, asset):
-        """One saved observation per ticker per process, shared by all callers."""
+        """Reuse each ticker's observation until the provider token changes."""
         from .provider_metadata import unknown_metadata
 
         asset = self._canonical(asset)
         with self._lock:
             state = self.coverage.setdefault(asset, {})
-            if asset not in self._metadata_checked:
+            token_revision = getattr(self.provider, "token_revision", None)
+            revision = token_revision() if token_revision is not None else 0
+            if self._metadata_checked.get(asset) != revision:
                 metadata = unknown_metadata()
                 try:
                     getter = getattr(self.provider, "get_metadata", None)
@@ -145,7 +147,7 @@ class HistorySynchronizer:
                 except Exception:
                     pass
                 state["provider_metadata"] = metadata
-                self._metadata_checked.add(asset)
+                self._metadata_checked[asset] = revision
                 self._save_coverage(asset)
             return deepcopy(state["provider_metadata"])
 
@@ -160,7 +162,6 @@ class HistorySynchronizer:
                 "sessions": self.settings.calendar_sessions,
                 "lookback_days": self.settings.calendar_lookback_days,
                 "min_observations": self.settings.calendar_min_observations,
-                "min_agreement": self.settings.calendar_min_agreement,
                 "boundary_overrides": (self.settings.calendar_boundary_overrides or {}).get(asset, {})}
 
     def _check_startup(self, asset, frames, signature, rules):
@@ -468,6 +469,15 @@ class HistorySynchronizer:
             },
         }
         view.attrs["history_coverage"] = deepcopy(self.coverage.get(asset, {}).get(timeframe, {}))
+        # Use full raw history as evidence, never extend returned prices past the
+        # requested cutoff. Resolve one unconfirmed native tail per evaluation.
+        position = source.index.searchsorted(requested_at, side="right") - 1
+        if 0 <= position < len(source) - 1:
+            from .historical_periods import historical_period_evidence
+            hourly = prices if timeframe == "1h" else self._read_prices(asset, "1h")
+            view.attrs["completion_context"]["historical_periods"] = historical_period_evidence(
+                prices, hourly, timeframe, requested_at, self.coverage.get(asset, {}), current_utc_time(),
+                four_hour=lambda: self._read_prices(asset, "4h"))
         return view
 
     def _normalize_view(self, asset, timeframe, source, requested_at):

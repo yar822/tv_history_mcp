@@ -2,10 +2,10 @@
 import sys
 import json
 import time
-from pathlib import Path
 from websocket import create_connection
+from tv_history.tv_auth import read_token
 
-token = (Path(__file__).resolve().parents[1] / '_token.txt').read_text().strip()
+token = read_token()
 if '--invalid' in sys.argv: token = 'invalid-test-token'
 ws = create_connection('wss://data.tradingview.com/socket.io/websocket', origin='https://data.tradingview.com', timeout=5)
 try:

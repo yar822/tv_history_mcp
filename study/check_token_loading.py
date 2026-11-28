@@ -7,10 +7,11 @@ from unittest.mock import patch
 
 from tvDatafeed import Interval
 from tv_history.provider import TvDatafeedProvider
+from tv_history.tv_auth import read_token
 
 logging.disable(logging.CRITICAL)
 project = Path(__file__).resolve().parents[1]
-expected = (project / "_token.txt").read_text(encoding="utf-8-sig").strip()
+expected = read_token()
 assert expected, "Token file is empty"
 previous_cwd = Path.cwd()
 try:
@@ -24,13 +25,11 @@ try:
 finally:
     os.chdir(previous_cwd)
 
-for exists, contents in [(False, ""), (True, " \n")]:
-    with patch("tvDatafeed.TvDatafeed") as factory:
-        factory.return_value.token = "login-fallback"
-        with patch("tv_history.provider.Path.is_file", return_value=exists):
-            with patch("tv_history.provider.Path.read_text", return_value=contents):
-                fallback = TvDatafeedProvider(None)._get_client()
-        assert fallback.token == "login-fallback"
+with patch("tv_history.provider_client.UtcTvDatafeed") as factory:
+    factory.return_value.token = "login-fallback"
+    with patch("tv_history.provider.read_token", return_value=""):
+        fallback = TvDatafeedProvider(None)._get_client()
+    assert fallback.token == "login-fallback"
 print("Missing and empty token files preserve login fallback.")
 
 client._TvDatafeed__ws_timeout = 10

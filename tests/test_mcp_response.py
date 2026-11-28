@@ -6,6 +6,12 @@ import pytest
 from tv_history.mcp_response import mcp_result
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_public_response_rejects_nonfinite_numbers(value):
+    with pytest.raises(ValueError, match="Out of range float values"):
+        mcp_result({"bars": [{"c": value}]})
+
+
 @pytest.mark.parametrize("is_error", [False, True])
 @pytest.mark.parametrize("image_bytes", [None, b"chart-image"])
 def test_public_response_omits_internal_metadata_without_mutating_input(is_error, image_bytes):

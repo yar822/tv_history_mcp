@@ -35,12 +35,16 @@ def make_settings(tmp_path) -> Settings:
 def test_project_settings_load_finalization_delays() -> None:
     configured = load_settings()
 
-    assert configured.finalization_delay_minutes == 5
-    assert configured.finalization_delay_by_exchange == {
-        "ICEEUR": 15,
-        "CME_MINI": 15,
-        "COMEX": 15,
-    }
+    assert configured.calendar_min_observations == 2
+    assert configured.calendar_sessions == 30
+
+    assert configured.finalization_delay_minutes == 20
+    assert not configured.finalization_delay_by_exchange
+    assert not configured.finalization_delay_by_asset
+    from tv_history.finality import finalization_delay
+    for asset in ("RUS:SI1!", "RUS:MX1!", "RUS:SBER", "COMEX:GC1!",
+                  "CME_MINI:NQ1!", "ICEEUR:BRN1!", "BITSTAMP:BTCUSD", "OTHER:NEW"):
+        assert finalization_delay(configured, asset) == pd.Timedelta(minutes=20)
 
 
 def frame(start: str, closes: list[float], freq: str = "1h") -> pd.DataFrame:
@@ -196,7 +200,8 @@ def test_asset_formats_resolve_to_symbol_and_exchange(tmp_path) -> None:
     assert path.name == "4h.csv"
 
 
-def test_provider_sends_exchange_symbol_input_in_tvdatafeed_argument_order(tmp_path) -> None:
+def test_provider_sends_exchange_symbol_input_in_tvdatafeed_argument_order(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr('tv_history.provider.TOKEN_FILE', tmp_path / 'tv_auth.json')
     class FakeClient:
         def __init__(self):
             self.arguments = None
@@ -216,7 +221,8 @@ def test_provider_sends_exchange_symbol_input_in_tvdatafeed_argument_order(tmp_p
     assert provider._client.arguments["n_bars"] == 25
 
 
-def test_provider_rejects_naive_timestamps_instead_of_guessing_timezone(tmp_path) -> None:
+def test_provider_rejects_naive_timestamps_instead_of_guessing_timezone(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr('tv_history.provider.TOKEN_FILE', tmp_path / 'tv_auth.json')
     class FoldHourClient:
         def get_hist(self, **kwargs):
             index = pd.DatetimeIndex(["2013-10-27 03:00:00"])

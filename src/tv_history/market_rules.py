@@ -14,7 +14,7 @@ LEGACY_PROFILE_TIMEZONES = {
 
 @dataclass(frozen=True)
 class MarketRule:
-    timezone: str | None = None
+    timezone: str = "UTC"
     timestamp_profile: str | None = None
 
 
@@ -37,9 +37,7 @@ def parse_market_rules(raw):
                 raise ValueError("Invalid market rule timestamp_profile")
 
     def validate_resolved(value):
-        if not value.get("timezone"):
-            raise ValueError("Market rules require an exchange or symbol timezone")
-        if value.get("timestamp_profile") == "utc_calendar" and value["timezone"] != "UTC":
+        if value.get("timestamp_profile") == "utc_calendar" and value.get("timezone", "UTC") != "UTC":
             raise ValueError("utc_calendar requires timezone UTC")
 
     result = {}
@@ -78,12 +76,13 @@ def resolve_market_rule(settings, asset):
         override = defaults.get("symbols", {}).get(symbol, {})
         # Explicit null clears the inherited profile; absence inherits it.
         resolved = {**defaults, **override}
-        return MarketRule(resolved.get("timezone"), resolved.get("timestamp_profile"))
+        return MarketRule(resolved.get("timezone", "UTC"), resolved.get("timestamp_profile"))
 
     profile = (settings.timestamp_profiles or {}).get(asset)
     if profile is None and asset in settings.rus_daily_trading_date_assets:
         profile = "moex_futures"
     zone = ((settings.calendar_timezones or {}).get(asset)
             or LEGACY_PROFILE_TIMEZONES.get(profile)
-            or (settings.calendar_timezones_by_exchange or {}).get(exchange))
+            or (settings.calendar_timezones_by_exchange or {}).get(exchange)
+            or "UTC")
     return MarketRule(zone, profile)

@@ -35,6 +35,7 @@ class CsvStorage:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._coverage_cache = OrderedDict()
+        self._price_cache = OrderedDict()
 
     def _coverage_document(self, path):
         """Private document, accessed under the storage lock; never returned directly."""
@@ -142,13 +143,27 @@ class CsvStorage:
 
     def read(self, asset: str, timeframe: str = "1h") -> pd.DataFrame:
         path = self.path_for(asset, timeframe)
-        if not path.exists():
-            return empty_frame()
-        frame = pd.read_csv(path, parse_dates=["timestamp_utc"])
-        frame = frame.set_index("timestamp_utc")
-        frame.index = pd.DatetimeIndex(frame.index).tz_convert("UTC")
-        result = frame[["open", "high", "low", "close", "volume"]].astype(float).sort_index()
         with _WRITE_LOCK:
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                self._price_cache.pop(path, None)
+                return empty_frame()
+            stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_dev, stat.st_ino)
+            cached = self._price_cache.get(path)
+            if cached is None or cached[0] != stamp:
+                frame = pd.read_csv(path, parse_dates=["timestamp_utc"])
+                frame = frame.set_index("timestamp_utc")
+                frame.index = pd.DatetimeIndex(frame.index).tz_convert("UTC")
+                prices = frame[["open", "high", "low", "close", "volume"]].astype(float).sort_index()
+                cached = (stamp, prices)
+                self._price_cache[path] = cached
+            self._price_cache.move_to_end(path)
+            while len(self._price_cache) > 16:
+                self._price_cache.popitem(last=False)
+            # Never expose the cached frame or cache completion/receipt metadata.
+            result = cached[1].copy(deep=True)
+            result.index = result.index.copy(deep=True)
             document = self._coverage_document(path.parent / "coverage.json")
             receipts = document.get("receipt_evidence", {}).get(timeframe)
             result.attrs["receipts"] = deepcopy(receipts) if receipts is not None else read_json(path.with_suffix(".receipts.json"), {})

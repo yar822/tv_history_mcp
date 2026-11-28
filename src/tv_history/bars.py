@@ -16,7 +16,7 @@ from .coverage import window_coverage
 from .rollover_adjustment import rollover_view, validate_rollover_parameters, RolloverParameterError
 
 
-MAX_COUNT = 1000
+MAX_COUNT = 5000
 
 
 class AssetBarsService:
@@ -34,11 +34,21 @@ class AssetBarsService:
         rollover: bool = False,
         rollover_start: str | None = None,
         rollover_end: str | None = None,
+        start_timestamp: str | None = None,
     ) -> dict:
         try:
             validate_rollover_parameters(rollover, rollover_start, rollover_end)
             normalized_asset = normalize_asset(asset)
             requested_at = parse_timestamp(timestamp)
+            requested_start = None
+            if start_timestamp is not None:
+                if not isinstance(start_timestamp, str) or not start_timestamp.strip():
+                    raise ValueError("start_timestamp must be a valid ISO-8601 timestamp")
+                requested_start = parse_timestamp(start_timestamp)
+                if pd.isna(requested_start):
+                    raise ValueError("start_timestamp must be a valid ISO-8601 timestamp")
+                if requested_start > requested_at:
+                    raise ValueError("start_timestamp must be at or before timestamp")
             duration = timeframe_duration(timeframe)
             parsed_sessions = parse_positive_integer(sessions, "sessions") if sessions is not None else None
             parsed_count = parse_count(count) if parsed_sessions is None else count
@@ -61,6 +71,8 @@ class AssetBarsService:
                 if parsed_sessions is not None
                 else opened.tail(parsed_count)
             )
+            if requested_start is not None:
+                bars = bars.loc[bars.index >= requested_start]
             delay = finalization_delay(self.settings, normalized_asset)
             completion_input = bars.copy(deep=False)
             context = dict(source.attrs.get("completion_context", {}))
@@ -88,7 +100,8 @@ class AssetBarsService:
                     (bars.index[-1] + duration).isoformat() if not bars.empty else None
                 ),
                 "bars": [
-                    serialize_bar(index, row, bool(detail["is_bar_complete"]), detail["completion_reason"], detail["completion_boundary"])
+                    {**serialize_bar(index, row, bool(detail["is_bar_complete"]), detail["completion_reason"], detail["completion_boundary"]),
+                     **({"completion_evidence": detail["completion_evidence"]} if isinstance(detail.get("completion_evidence"), dict) else {})}
                     for (index, row), detail in zip(
                         bars.iterrows(), details.to_dict("records")
                     )
@@ -134,7 +147,7 @@ def serialize_bar(index: pd.Timestamp, row: pd.Series, is_final: bool, reason: s
         "t": iso_utc(index),
         "is_bar_complete": is_final,
         "completion_reason": reason,
-        "completion_boundary": boundary,
+        "completion_boundary": None if pd.isna(boundary) else boundary,
         "o": float(row["open"]),
         "h": float(row["high"]),
         "l": float(row["low"]),

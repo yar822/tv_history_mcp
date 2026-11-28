@@ -24,26 +24,18 @@ market_rules:
       timestamp_profile: utc_calendar
 
 provider:
+  token_refresh:
+    enabled: true
+    interval_hours: 3
   initial_bars: 5000
   refresh_overlap_bars: 5
-  finalization_delay_minutes: 5
-  finalization_delay_by_exchange:
-    ICEEUR: 15
-    CME_MINI: 15
-    COMEX: 15
-  # Boundary exceptions only; ordinary latest bars always await a successor.
-  finalization_delay_by_asset:
-    "RUS:MX1!": 5
-    "RUS:SI1!": 5
-    "COMEX:GC1!": 15
-    "CME_MINI:NQ1!": 15
-    "ICEEUR:BRN1!": 15
+  # Calendar boundaries; hourly bars without a usable boundary have a separate 1h fallback delay.
+  finalization_delay_minutes: 20
 
 calendar:
   completed_sessions: 30
   lookback_days: 90
-  min_observations: 4
-  min_agreement: 0.9
+  min_observations: 2
   # asset -> timeframe -> raw UTC opening ISO timestamp -> actual close ISO timestamp.
   # Date-specific overrides must use timezone-aware values.
   boundary_overrides: {}

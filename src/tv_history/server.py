@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import os
 import socket
+import sys
 from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -21,6 +22,7 @@ from .storage import CsvStorage
 from .sync import HistorySynchronizer
 from .startup import startup_message
 from .trading_session import TradingSessionService
+from .tv_auth_refresh import token_refresh_service
 
 
 settings = load_settings()
@@ -113,7 +115,9 @@ async def asset_analysis(
     indicators, structure, levels, signals, and other derived metrics still use
     finalized bars only. Bar completion uses source confirmation plus the
     asset-specific delay only at a verified session/period end, with a fresh download.
-    Ordinary latest bars await a successor. Execution output contains timestamps
+    Without a usable calendar boundary, native hourly bars can also complete one
+    hour after their nominal close with a fresh matching download.
+    Execution output contains timestamps
     and bar status, OHLCV and previous-bar data, ATR,
     recent path, market structure and trend state, actionable levels and bar
     signal, week context, weekly VWAP, session data when applicable, and data
@@ -141,6 +145,7 @@ async def asset_bars(
     rollover: bool = False,
     rollover_start: str | None = None,
     rollover_end: str | None = None,
+    start_timestamp: str | None = None,
 ) -> CallToolResult:
     """Return OHLCV bars, ordered oldest-first.
 
@@ -149,7 +154,12 @@ async def asset_bars(
             SYMBOL:EXCHANGE form is also accepted.
         timeframe: 1h, 4h, 1D, or 1W. Default: 1h.
         timestamp: ISO-8601 window cutoff. Default: current UTC time.
-        count: Bars counting backward from timestamp, 1-1000. Default: 100.
+        start_timestamp: Optional inclusive lower bound on bar opening times.
+            ISO-8601; timezone offsets are converted to UTC, naive times use UTC.
+            Must be at or before timestamp. Count/sessions still limit the window;
+            bars before this bound are excluded. Omitted: no lower bound.
+        count: Bars counting backward from timestamp, 1-5000. Default: 100.
+            Returns fewer bars when available history is shorter.
         sessions: Return all bars from the last N distinct UTC trading dates.
             When supplied, sessions takes precedence over count.
         rollover: Default false (raw prices). Explicit true smooths confirmed midweek 1h futures roll gaps
@@ -175,7 +185,7 @@ async def asset_bars(
     """
     result = await asyncio.to_thread(
         bars_service.get_bars, asset, timeframe, timestamp, count, sessions, rollover,
-        rollover_start, rollover_end
+        rollover_start, rollover_end, start_timestamp
     )
     await add_provider_metadata(result, asset)
     return mcp_result(result)
@@ -263,12 +273,32 @@ def main() -> None:
     chart_service = AssetChartService(settings, synchronizer, storage)
 
     startup_message(f"Starting MCP transport ({args.transport})...")
-    if args.transport == "stdio":
-        mcp.run()
-    else:
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
-        mcp.run(transport="streamable-http")
+    with token_refresh_service(settings):
+        if args.transport == "stdio":
+            mcp.run()
+        else:
+            try:
+                run_http(args.host, args.port)
+            except KeyboardInterrupt:
+                # Uvicorn replays SIGINT after completing graceful shutdown.
+                return
+
+
+def run_http(host: str, port: int) -> None:
+    import uvicorn
+
+    config = uvicorn.Config(
+        mcp.streamable_http_app(),
+        host=host,
+        port=port,
+        log_level=mcp.settings.log_level.lower(),
+        timeout_graceful_shutdown=5,
+    )
+    server = uvicorn.Server(config)
+    # A reset during Windows Proactor socket cleanup can prevent detachment.
+    loop_factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    with asyncio.Runner(loop_factory=loop_factory) as runner:
+        runner.run(server.serve())
 
 
 def check_listen_address(host: str, port: int) -> None:

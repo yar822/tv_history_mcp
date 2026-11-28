@@ -22,7 +22,7 @@ def mcp_result(payload: dict, image_bytes: bytes | None = None) -> CallToolResul
             key: value for key, value in payload["error"].items()
             if key not in _INTERNAL_METADATA
         }
-    content = [TextContent(type="text", text=json.dumps(payload, indent=2))]
+    content = [TextContent(type="text", text=json.dumps(payload, indent=2, allow_nan=False))]
     if image_bytes is not None:
         content.append(Image(data=image_bytes, format="png").to_image_content())
     return CallToolResult(

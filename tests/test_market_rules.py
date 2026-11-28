@@ -24,7 +24,8 @@ from test_trading_dates import frame
     ("CME_MINI:NQ1!", "America/Chicago", "cme_overnight"),
     ("ICEEUR:BRN1!", "Europe/London", "ice_brent"),
     ("BITSTAMP:BTCUSD", "UTC", "utc_calendar"),
-    ("NASDAQ:ABC", None, None),
+    ("NASDAQ:ABC", "UTC", None),
+    ("TVC:DXY", "UTC", None),
 ])
 def test_configured_defaults_and_exceptions(asset, zone, profile):
     rule = resolve_market_rule(load_settings(), asset)
@@ -43,6 +44,20 @@ def test_symbol_overrides_each_field_independently():
     assert (rule.timezone, rule.timestamp_profile) == ("Europe/London", "moex_futures")
     rule = resolve_market_rule(cfg, "RUS:ALT")
     assert (rule.timezone, rule.timestamp_profile) == ("America/Chicago", "cme_overnight")
+
+
+def test_omitted_timezones_default_to_utc_with_explicit_symbol_override():
+    cfg = replace(load_settings(), market_rules=parse_market_rules({"exchanges": {
+        "TVC": {"symbols": {"VIX": {"timezone": "America/Chicago"}}},
+        "OTHER": {"timestamp_profile": "utc_calendar"},
+    }}))
+    assert resolve_market_rule(cfg, "TVC:DXY").timezone == "UTC"
+    assert resolve_market_rule(cfg, "TVC:VIX").timezone == "America/Chicago"
+    assert resolve_market_rule(cfg, "OTHER:ABC").timezone == "UTC"
+
+
+def test_legacy_unconfigured_asset_defaults_to_utc(tmp_path):
+    assert resolve_market_rule(make_settings(tmp_path), "TVC:DXY").timezone == "UTC"
 
 
 @pytest.mark.parametrize("tf", ["1D", "1W"])
@@ -93,7 +108,6 @@ def test_first_request_and_restart_apply_unified_sber_exception(tmp_path):
 
 
 @pytest.mark.parametrize("rule", [
-    {"timestamp_profile": "moex_futures"},
     {"timezone": "UTC", "timestamp_profile": "typo"},
     {"timezone": None},
     {"timezone": "Europe/Moscow", "timestamp_profile": "utc_calendar"},

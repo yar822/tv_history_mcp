@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from tv_history import provider_rollovers as adapter
+from tv_history.tv_auth import read_token
 
 
 def main():
@@ -14,7 +15,7 @@ def main():
     parser.add_argument("--asset", default="ICEEUR:BRN1!")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    token = Path("_token.txt").read_text(encoding="utf-8-sig").strip()
+    token = read_token()
     connection = adapter.create_connection
     now = datetime.now(timezone.utc)
     cases = [("60", "now"), ("1D", "now"), ("1W", "now"),

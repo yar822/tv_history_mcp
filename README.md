@@ -12,6 +12,26 @@ timeframes (1h, 4h, 1D, 1W) before answering, independent of response count.
 
 ## Install and run
 
+The provider reads `_secrets/tv_auth.json` before each TradingView request. The
+file contains `token`, `updated_at`, `expires_at`, and `updated_by`. Timestamps
+use UTC at whole-second precision, for example `2026-11-17T12:37:40`. If the
+JSON file is absent, the provider can read the legacy
+`_secrets/tv_token.txt`. A changed nonempty token takes effect without a restart.
+When the provider replaces the token in an existing client, it prints one
+message to stderr with the expiry in Istanbul time if available.
+
+The `provider.token_refresh` section of `config.yaml` controls the MCP's
+background refresh service. The service refreshes 15 minutes before the token's
+expiry. If the token has no expiry claim, it uses `updated_at` plus
+`interval_hours`, which defaults to three hours. It reuses the dedicated Chrome profile,
+validates the new token with one MX lookup, and atomically replaces the JSON
+file. Failed refreshes keep the saved token, log the next retry time in Istanbul,
+and retry after the same `interval_hours` setting.
+Set `enabled: false` to disable the worker or `chrome_executable` to specify a
+different Chrome path. Run one refresh worker per dedicated profile. If sign-in
+expires, use the [interactive Chrome probe](official_tv_mcp/README.md#local-chart-token-test)
+to sign in again. The service runs while the MCP process is active.
+
 Bar timestamps are decoded directly from TradingView Unix timestamps into
 timezone-aware UTC. Changing the PC timezone requires no configuration change
 or restart after this version is running. Restart once to activate this update.
@@ -37,14 +57,16 @@ Analysis, bars, and chart MCP responses include `provider_metadata`, for example
 
 A separate symbol-only lookup runs once per known ticker at startup, and once
 before the first response for a new ticker. The result is stored in the ticker's
-existing `coverage.json` and reused until restart. It does not change OHLCV
+existing `coverage.json` and reused until the token changes or the server
+restarts. It does not change OHLCV
 extraction or completion rules. Lookups are serialized with provider downloads.
 `delay_seconds: null` means no numeric delay was reported. `auth_token` is true
 when symbol resolution succeeds after token authentication, false for anonymous
 access or explicit rejection, and null when status cannot be established.
 Lookup failures return unknown metadata without preventing normal bar requests.
 Each unavailable ticker can add up to the lookup timeout (5 seconds, plus connection
-cleanup) to startup. Restart to refresh metadata after changing the token.
+cleanup) to startup. After token rotation, the next metadata request for each
+ticker refreshes its observation.
 
 ```powershell
 cd C:\_tools\202607_tradingview_mcp\tv_history
@@ -86,8 +108,8 @@ asset_analysis(
 ```
 
 When `timestamp` is omitted, `price_data` may contain the latest received
-non-final bar. Its `is_bar_complete` status uses successor confirmation or a
-verified session-boundary exception with fresh data;
+non-final bar. Its `is_bar_complete` status uses successor confirmation, a
+verified session-boundary exception, or the hourly elapsed fallback with fresh data;
 all derived analysis continues to use finalized bars only.
 
 The compact execution response is the only response format and is returned by
@@ -113,8 +135,17 @@ asset_bars(
 ```
 
 `asset_bars` returns OHLCV bars oldest-first. It includes an opened latest bar by
-default and marks each bar with `is_bar_complete`. Use `count` (1–1000) or `sessions`;
-when both are supplied, `sessions` wins.
+default and marks each bar with `is_bar_complete`. Use `count` (1–5000) or `sessions`;
+when both are supplied, `sessions` wins. A single call can return up to 5,000 bars;
+shorter available history returns fewer bars.
+
+Use optional `start_timestamp="2000-01-01T00:00:00Z"` to exclude bars whose
+opening time is earlier than that instant (inclusive start). `timestamp` remains
+the end cutoff and must be at or after `start_timestamp`. The existing `count`
+or `sessions` selection still applies, so the first returned bar may be later
+than the requested start. Offsets are converted to UTC; timestamps without an
+offset use UTC. Omit `start_timestamp` for the existing behavior. An empty
+window returns an empty `bars` list.
 
 ```text
 asset_chart(
@@ -398,16 +429,18 @@ history and returns its existing diagnostics. Data repairs rebuild the view.
 Download/mutation locking is retained. See the changelog for before/after response
 comparisons and cached-request timing results; restart MCP to load the optimization.
 
-Ordinary latest bars remain incomplete regardless of elapsed time. A later raw
+Elapsed time alone never completes a latest bar. A later raw
 source bar in the same asset/timeframe series confirms the preceding bar. Raw
 source timestamps determine ordering even when 1D/1W labels are normalized.
 
-Without a successor, completion requires a confidently learned physical boundary
-and a successful download **started after boundary + asset delay**, containing
+Without a successor, calendar-based completion requires a learned physical boundary
+and a successful download **started at or after boundary + asset delay**, containing
 the target candle. Receipt metadata includes an OHLCV fingerprint so stale receipt
-evidence cannot authenticate a changed CSV row. Default delay is five minutes;
+evidence cannot authenticate a changed CSV row. The project delay is 20 minutes;
 asset overrides take precedence over exchange overrides and the default. The
-same asset delay applies to 1h/4h/1D/1W. It is not applied to ordinary intraday bars.
+same asset delay applies to calendar boundaries for 1h/4h/1D/1W. Native hourly
+bars without a usable boundary have a separate one-hour post-close fallback,
+also requiring a fresh matching download.
 These delays do not guarantee immunity from later provider/settlement corrections.
 
 Startup first backs up the caches, then checks per-ticker metadata in
@@ -448,9 +481,13 @@ The learner selects 30 qualifying trading-session dates within a 90-day bound.
 Contiguous hourly segments are grouped by their local starting date, so multiple
 segments around an intraday break count once. Overnight segments retain their
 starting date. The first/last partial runs, anomalous segment shapes, and dates
-missing expected segments are excluded. Recent weekday/start-time templates need
-at least four observations and 90% agreement; older matching dates may fill the
-30-date window. Unknown timezones or insufficient data disable learned exceptions.
+missing expected segments are excluded. From the latest 30 candidate session dates,
+each weekday/start-time group uses its most frequent exact pattern with at least
+two matches. Tied patterns leave the group unavailable. Native boundary rules use
+the same selection, keeping close and next-opening times together; no percentage
+agreement or latest-sample match is required. Older matching dates may fill the
+30 qualifying dates. Missing timezone configuration defaults to UTC; insufficient
+data still disables learned exceptions.
 `market_rules.exchanges` is the shared source for calendar timezones and daily/
 weekly timestamp profiles. Each ticker inherits its exchange's `timezone` and
 `timestamp_profile`; entries under `symbols` override individual fields. An
@@ -464,7 +501,9 @@ cme_overnight, ICEEUR to Europe/London and ice_brent, and BITSTAMP to UTC and
 utc_calendar. This intentionally applies the configured profile to new tickers;
 add symbol exceptions for instruments using different date conventions. Session
 hours and breaks are still learned separately per ticker. Unconfigured exchanges
-retain native labels and have no learned boundary exceptions without a timezone.
+retain native labels and learn calendars in UTC. Omitted exchange timezones also
+default to UTC; explicit exchange/symbol timezones take precedence. UTC-based
+calendars do not follow a market's seasonal local-time changes automatically.
 
 Restart MCP after changes to rebuild existing calendars. Local civil times,
 rather than fixed UTC offsets, instantiate boundaries across DST. Profiles now
@@ -500,8 +539,7 @@ market_rules:
 calendar:
   completed_sessions: 30
   lookback_days: 90
-  min_observations: 4
-  min_agreement: 0.9
+  min_observations: 2
   boundary_overrides:
     "NASDAQ:EXAMPLE":
       1D:
@@ -552,15 +590,80 @@ does not appear in MCP responses.
 
 Bars add `completion_reason` and nullable `completion_boundary`; all endpoints
 add `completion_calendar` metadata. Reasons include `successor_received`,
-`session_boundary_delay`, `period_boundary_delay`, `awaiting_successor`,
+`session_boundary_delay`, `period_boundary_delay`, `hourly_elapsed_fallback`, `awaiting_successor`,
 `awaiting_boundary_delay`, `awaiting_fresh_data`, and `calendar_unavailable`.
 Existing fields/types are retained. Legacy nominal `bar_close`/`effective_bar_close`
 fields retain their prior timestamp convention; `completion_boundary` carries the
-physical boundary used by a timeout. Strict consumers asserting exact JSON key
+boundary used for confirmation (sometimes a conservative upper bound rather
+than the exact physical close). Strict consumers asserting exact JSON key
 sets must allow the additions. Bars, explicit/live analysis, and charts use the
 same completion evaluator; downstream daily indicators receive finalized data.
 
+The project config sets `provider.finalization_delay_minutes: 20` for all assets,
+with no exchange or asset overrides. This delay applies to learned or explicitly
+overridden session/period boundaries across 1h, 4h, 1D and 1W bars. Completion
+requires a successful target-bar download requested at least 20 minutes after
+the boundary. Successor confirmation does not wait for this delay. These settings
+do not control download frequency, polling or token refresh. Restart MCP after
+changing the configuration.
+
+For native 1h bars only, when no usable calendar boundary exists (including a
+missing or suspended rule), completion can instead use a fixed one-hour delay
+after the nominal close: source opening + one hour + one hour. This does not use
+the configured 20-minute delay. It requires both a cutoff at or after that
+deadline and a matching OHLCV download requested at or after it, and returns
+`hourly_elapsed_fallback`. For example, a 20:00 UTC bar can qualify from 22:00 UTC
+(01:00 Istanbul). A usable calendar boundary keeps its configured delay even if
+fresh data is missing. Evaluation occurs on requests; there is no background timer.
+
 A historical cutoff limits eligible source bars and ordinary successor evidence.
+All native timeframes (`1h`, `4h`, `1D`, `1W`) can additionally confirm a
+historical tail using a later cached same-timeframe successor and a verified
+dated period end at or before the requested cutoff. The end is reconstructed
+from hourly bars within the native source-open/successor interval, not from
+the displayed trading-date label or today's recurring schedule. Intraday
+prefixes must be contiguous and match native OHLC; daily/weekly periods must
+match O/H/L (settlement closes and revised volumes need not equal intraday
+aggregates). Both ends need hourly evidence, allowing at most a one-hour
+native-to-hourly opening offset. Unknown coverage, confirmed missing intervals,
+price contradictions, absent successors and future observations cannot use
+this path. Uncertain gaps remain explicitly uncertain.
+
+When hourly reconstruction is unavailable or contradictory, daily/weekly tails
+can use matching, successor-bracketed native `4h` evidence under the same
+coverage checks. The last supporting opening plus four hours is a conservative
+upper bound; it must not overlap the next native period. Supporting opening
+offsets may be at most one support interval. Evidence identifies `four_hour`
+bounds/counts and `four_hour_duration_upper_bound` explicitly.
+
+For `1h` and `4h`, a cached native successor also confirms a tail once its full
+native duration has elapsed by the requested cutoff, without requiring hourly
+history or a learned calendar. This returns
+`historical_intraday_elapsed_successor_confirmed` with
+`native_duration_upper_bound` evidence. Earlier, shortened closes still need
+verified reconstruction. Coverage gaps outside the maximum intraday extent no
+longer veto that reconstruction. No fixed daily/weekly duration is assumed.
+An observed successor without a verified boundary yields
+`historical_boundary_unverified`; a reconstructed end after the cutoff yields
+`period_end_after_cutoff`. Historical age alone never confirms a bar.
+
+Successful reconstruction returns `historical_period_close_successor_confirmed`,
+`completion_boundary`, and, in `asset_bars`, `completion_evidence` with the raw
+source identity, successor, hourly bounds/count, matching basis, coverage and
+evaluation observation time. This is retrospective evidence, not a claim that
+the final revision was available at the original decision time. Source OHLCV,
+rollover behavior and the requested price window are unchanged; no service
+restart or historical data download is needed to compute evidence from cache.
+Running services must load the new code before returning the changed metadata.
+
+Storage reuses up to 16 parsed price frames per storage instance, checking file
+size, nanosecond modification/change times and file identity on every read.
+Changed, replaced or deleted files invalidate the corresponding entry. Callers
+receive independent copies; receipts are obtained separately and completion is
+re-evaluated for each cutoff. Historical reconstruction tries hourly evidence
+once and loads `4h` support lazily only if a daily/weekly fallback is needed.
+Cold reads and evicted entries still parse their CSV files.
+
 For the final `1h` bar of an ended historical week, completion uses the same
 observed boundaries and coverage safeguards as dated `trading_session`. A later
 cached successor can confirm that bar once the requested cutoff reaches its
@@ -572,7 +675,7 @@ weekly boundary fallback (`weekly_close_successor_confirmed`), still requiring
 a matching hourly end, a cutoff at or after it, and a cached successor.
 The schedule or observations may be newer than the cutoff. Later prices remain
 excluded from returned bars and indicators; completion reconstructs history.
-Unknown weekly boundaries and other bars retain existing rules. Undated
+Unknown boundaries without verified period evidence retain existing rules. Undated
 `trading_session` remains recurring; historical callers must pass `date`.
 A calendar built
 today cannot authorize a boundary exception before its effective time. Historical

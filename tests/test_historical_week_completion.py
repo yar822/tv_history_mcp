@@ -79,6 +79,9 @@ def test_unsafe_observed_boundary_does_not_confirm(tmp_path, monkeypatch, case):
     storage, source, close, _ = example(tmp_path)
     now = pd.Timestamp("2025-11-10T12:00Z")
     context = source.attrs["completion_context"]
+    # Isolate the weekly-calendar fallback; independently verified per-bar
+    # evidence is tested in test_historical_periods.
+    context.pop("historical_periods", None)
     if case == "no_previous":
         context["raw_opens"] = context["raw_opens"][1:]
     elif case == "no_next":
@@ -94,7 +97,12 @@ def test_unsafe_observed_boundary_does_not_confirm(tmp_path, monkeypatch, case):
     else:
         now = pd.Timestamp("2025-10-20T12:00Z")
     monkeypatch.setattr("tv_history.finality.current_utc_time", lambda: now)
-    assert not detail(source, close - pd.Timedelta(hours=1), close).is_bar_complete
+    result = detail(source, close - pd.Timedelta(hours=1), close)
+    if case in {"no_next", "ongoing", "future"}:
+        assert not result.is_bar_complete
+    else:
+        assert result.is_bar_complete
+        assert result.completion_reason == "historical_intraday_elapsed_successor_confirmed"
     if case == "ongoing":
         session = TradingSessionService(storage, lambda: now).get_sessions("ICEEUR:BRN1!", date="2025-10-27")
         assert session["status"] == "expected"

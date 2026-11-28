@@ -44,6 +44,15 @@ def boundary_from_rule(opened, rule, zone):
     ).tz_convert("UTC")
 
 
+def matching_pattern(counter, minimum):
+    """Select a repeated pattern only when it has a unique highest count."""
+    ranked = Counter({pattern: count for pattern, count in counter.items()
+                      if pattern is not None and count >= minimum}).most_common(2)
+    if not ranked or (len(ranked) > 1 and ranked[0][1] == ranked[1][1]):
+        return None
+    return ranked[0][0]
+
+
 def learn_calendar(asset, frames, settings, now):
     zone = resolve_market_rule(settings, asset).timezone
     result = {"schema_version": 1, "asset": asset, "timezone": zone,
@@ -77,8 +86,8 @@ def learn_calendar(asset, frames, settings, now):
         counts[(start.weekday(), start.hour, start.minute)][shape(part.index, zone)] += 1
     templates = defaultdict(list)
     for (weekday, _hour, _minute), counter in counts.items():
-        pattern, count = counter.most_common(1)[0]
-        if count >= settings.calendar_min_observations and count / sum(counter.values()) >= settings.calendar_min_agreement:
+        pattern = matching_pattern(counter, settings.calendar_min_observations)
+        if pattern is not None:
             templates[weekday].append(pattern)
     # Count trading-session dates, not separate runs around a lunch break.
     by_date = defaultdict(list)
@@ -138,9 +147,9 @@ def learn_calendar(asset, frames, settings, now):
             observations[key].append(learned)
     for key, samples in observations.items():
         counter = Counter(samples)
-        pattern, count = counter.most_common(1)[0]
-        # Recent contradictory evidence disables a previously dominant boundary.
-        if pattern is not None and samples[-1] == pattern and count >= settings.calendar_min_observations and count / len(samples) >= settings.calendar_min_agreement:
+        pattern = matching_pattern(counter, settings.calendar_min_observations)
+        if pattern is not None:
+            count = counter[pattern]
             result["rules"][key] = {"offset": pattern[0], "next_offset": pattern[1], "observations": count,
                                     "total": len(samples), "confidence": count / len(samples)}
     result["status"] = "ready"

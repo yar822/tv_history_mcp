@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 
 import pandas as pd
 import pytest
@@ -9,11 +10,46 @@ from tv_history.bars import (
     AssetBarsService,
     finality_flags,
     finalization_delay,
+    serialize_bar,
 )
 from tv_history.analysis import short_term_metrics
 from tv_history.mcp_response import mcp_result
 
 from test_analysis import FakeSynchronizer, settings
+
+
+@pytest.mark.parametrize("known_boundary", [None, "2026-11-13T22:00:00+00:00"])
+def test_completion_table_preserves_missing_boundaries_as_none(monkeypatch, known_boundary):
+    import tv_history.finality as module
+
+    source = pd.DataFrame(
+        {"open": 100., "high": 102., "low": 99., "close": 101., "volume": 42.},
+        index=pd.date_range("2026-11-13T19:00Z", periods=3, freq="1h"))
+    monkeypatch.setattr(module, "expected_boundary", lambda *args:
+                        pd.Timestamp(known_boundary) if known_boundary else None)
+    details = module.completion_details(source, pd.Timedelta(hours=1),
+                                        source.index[-1], pd.Timedelta(minutes=20))
+    boundaries = details["completion_boundary"].tolist()
+    assert boundaries[0] is None
+    assert boundaries[1] is None
+    assert boundaries[2] == known_boundary
+    assert details["is_bar_complete"].tolist() == [True, True, False]
+    json.dumps(details.to_dict("records"), allow_nan=False)
+
+
+@pytest.mark.parametrize("boundary", [None, float("nan"), pd.NA, pd.NaT,
+                                     "2026-11-13T22:00:00+00:00"])
+def test_serialize_bar_boundary_is_null_or_unchanged_timestamp(boundary):
+    row = pd.Series({"open": 100., "high": 102., "low": 99., "close": 101., "volume": 42.})
+    bar = serialize_bar(pd.Timestamp("2026-11-13T21:00Z"), row, True,
+                        "successor_received", boundary)
+    expected = boundary if isinstance(boundary, str) else None
+    assert bar == {"t": "2026-11-13T21:00:00Z", "is_bar_complete": True,
+                   "completion_reason": "successor_received", "completion_boundary": expected,
+                   "o": 100., "h": 102., "l": 99., "c": 101., "v": 42.}
+    response = mcp_result({"bars": [bar]})
+    assert json.loads(response.content[0].text) == response.structuredContent
+    json.dumps(response.structuredContent, allow_nan=False)
 
 
 def test_small_response_checks_only_returned_rows_with_full_successor_evidence(tmp_path, monkeypatch):
@@ -80,6 +116,12 @@ def test_weekly_close_confirmation_keeps_price_window_and_atr(tmp_path):
     assert result["bars"][-1]["is_bar_complete"] is True
     assert all(b["c"] == 100. for b in result["bars"])
     assert result["atr_14"] == expected_atr
+    assert all(b["completion_boundary"] is None for b in result["bars"][:-1])
+    assert result["bars"][-1]["completion_boundary"] == "2026-09-18T21:00:00+00:00"
+    # A real mixed-boundary response must be strict JSON in both MCP forms.
+    response = mcp_result(result)
+    assert json.loads(response.content[0].text) == response.structuredContent
+    json.dumps(response.structuredContent, allow_nan=False)
 
 
 def session_frame() -> pd.DataFrame:
@@ -154,6 +196,57 @@ def test_asset_bars_count_returns_exact_completed_tail(tmp_path) -> None:
                for bar in result["bars"])
 
 
+@pytest.mark.parametrize("start", ["2026-03-22T23:00:00Z",
+                                  "2026-03-23T02:00:00+03:00",
+                                  "2026-03-22T23:00:00"])
+def test_asset_bars_start_timestamp_is_inclusive_and_normalized(tmp_path, start):
+    service = AssetBarsService(settings(tmp_path), FakeSynchronizer(session_frame()))
+    result = service.get_bars("ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z",
+                              start_timestamp=start)
+    assert [bar["t"] for bar in result["bars"]] == [
+        "2026-03-22T23:00:00Z", "2026-03-23T00:00:00Z"]
+    assert result["bars_returned"] == 2
+    assert result["sessions_covered"] == 2
+    assert result["bars"][-1]["is_bar_complete"] is False
+
+
+@pytest.mark.parametrize("selection", [{"count": 2}, {"sessions": 2, "count": 1}])
+def test_asset_bars_start_timestamp_preserves_window_limits(tmp_path, selection):
+    service = AssetBarsService(settings(tmp_path), FakeSynchronizer(session_frame()))
+    baseline = service.get_bars("ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z", **selection)
+    result = service.get_bars("ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z",
+                              start_timestamp="2000-01-01T00:00:00Z", **selection)
+    assert result == baseline
+
+
+@pytest.mark.parametrize("start", ["2026-03-22T23:30:00Z", "2026-03-23T00:00:00Z"])
+def test_asset_bars_start_timestamp_can_select_only_cutoff_bar(tmp_path, start):
+    service = AssetBarsService(settings(tmp_path), FakeSynchronizer(session_frame()))
+    result = service.get_bars("ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z",
+                              start_timestamp=start, sessions=4)
+    assert [bar["t"] for bar in result["bars"]] == ["2026-03-23T00:00:00Z"]
+
+
+def test_asset_bars_start_timestamp_empty_window(tmp_path):
+    service = AssetBarsService(settings(tmp_path), FakeSynchronizer(session_frame()))
+    result = service.get_bars("ICEEUR:BRN1!", "1h", "2026-03-21T23:00:00Z",
+                              start_timestamp="2026-03-21T00:00:00Z")
+    assert result["bars"] == []
+    assert result["bars_returned"] == result["sessions_covered"] == 0
+    assert result["atr_14"] is result["effective_bar_close"] is None
+
+
+@pytest.mark.parametrize("start", ["", "bad-date", "NaT", "2026-03-24T00:00:00Z"])
+def test_asset_bars_rejects_invalid_start_before_loading_history(tmp_path, start):
+    class UnusedSynchronizer:
+        def ensure_available(self, *args, **kwargs):
+            pytest.fail("invalid bounds must not fetch history")
+    service = AssetBarsService(settings(tmp_path), UnusedSynchronizer())
+    result = service.get_bars("ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z",
+                              start_timestamp=start)
+    assert result["error"]["code"] == "INVALID_PARAMETER"
+
+
 def test_asset_bars_sessions_override_count_and_short_history_is_not_error(tmp_path) -> None:
     service = AssetBarsService(settings(tmp_path), FakeSynchronizer(session_frame()))
 
@@ -161,13 +254,13 @@ def test_asset_bars_sessions_override_count_and_short_history_is_not_error(tmp_p
         "ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z", count=5000, sessions=2
     )
     short_result = service.get_bars(
-        "ICEEUR:BRN1!", "1h", "2026-03-18T02:00:00Z", count=1000
+        "ICEEUR:BRN1!", "1h", "2026-03-18T02:00:00Z", count=5000
     )
 
     assert sessions_result["bars_returned"] == 3
     assert sessions_result["sessions_covered"] == 2
     assert "error" not in short_result
-    assert short_result["bars_returned"] < 1000
+    assert short_result["bars_returned"] < 5000
 
 
 def test_count_path_reports_sunday_reopen_as_a_second_session(tmp_path) -> None:
@@ -204,10 +297,27 @@ def test_asset_bars_rejects_count_above_cap_when_sessions_are_absent(tmp_path) -
     service = AssetBarsService(settings(tmp_path), FakeSynchronizer(session_frame()))
 
     result = service.get_bars(
-        "ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z", count=1001
+        "ICEEUR:BRN1!", "1h", "2026-03-23T00:00:00Z", count=5001
     )
 
     assert result["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.parametrize("count", [1001, 5000])
+def test_asset_bars_returns_large_count_in_one_call(tmp_path, count) -> None:
+    index = pd.date_range("2025-01-01", periods=5001, freq="1h", tz="UTC",
+                          name="timestamp_utc")
+    source = pd.DataFrame(
+        {"open": 100., "high": 102., "low": 99., "close": 101., "volume": 42.},
+        index=index,
+    )
+    service = AssetBarsService(settings(tmp_path), FakeSynchronizer(source))
+
+    result = service.get_bars("BITSTAMP:BTCUSD", "1h", index[-1].isoformat(), count=count)
+
+    assert "error" not in result
+    assert result["bars_returned"] == count
+    assert [pd.Timestamp(bar["t"]) for bar in result["bars"]] == list(index[-count:])
 
 
 def test_finality_requires_successor_without_calendar_evidence() -> None:

@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 from dataclasses import replace
 
 import pandas as pd
 import pytest
 
-from tv_history.calendar import learn_calendar, expected_boundary, suspend_conflicts, boundary_from_rule
+from tv_history.calendar import learn_calendar, expected_boundary, suspend_conflicts, boundary_from_rule, matching_pattern
 from tv_history.finality import completion_details, finalization_delay
 from tv_history.storage import CsvStorage, read_json
 from tv_history.sync import HistorySynchronizer
@@ -12,6 +13,33 @@ from test_sync import make_settings, frame
 
 
 ASSET = "NASDAQ:ABC"
+
+
+@pytest.mark.parametrize("counts,expected", [
+    ({"normal": 2}, "normal"),
+    ({"normal": 2, "exception": 1}, "normal"),
+    ({"normal": 3, "exception": 2}, "normal"),
+    ({"normal": 2, "exception": 2}, None),
+    ({"normal": 1}, None),
+    ({None: 5, "normal": 2}, "normal"),
+])
+def test_pattern_requires_two_matches_and_unique_most_frequent(counts, expected):
+    assert matching_pattern(Counter(counts), 2) == expected
+
+
+def test_holiday_reopening_does_not_remove_most_frequent_combined_boundary(tmp_path):
+    frames = native_frames()
+    # The latest Wednesday starts an hour later. Tuesday's close is unchanged,
+    # but its last observed (close, reopening) pair differs from the majority.
+    frames["1h"] = frames["1h"].drop(pd.Timestamp("2026-08-26T09:00Z"))
+    cal = learn_calendar(ASSET, frames, configured(tmp_path), pd.Timestamp("2026-09-01T00:00Z"))
+    rule = cal["rules"]["1h|1:15:00"]
+    assert rule["offset"] == (0, 16, 0)
+    assert rule["next_offset"] == (1, 9, 0)
+    assert rule["observations"] >= 2
+    assert rule["confidence"] < 0.9
+    assert expected_boundary(cal, "1h", pd.Timestamp("2026-09-01T15:00Z"),
+                             pd.Timestamp("2026-09-01T16:05Z")) == pd.Timestamp("2026-09-01T16:00Z")
 
 
 def native_frames(weekends=False):
@@ -99,6 +127,38 @@ def test_intraday_mx1_regression_and_successor_confirmation(tmp_path):
     assert not evaluate(f, "1h", "2026-09-01T10:59Z").is_bar_complete
 
 
+@pytest.mark.parametrize("cal", [None, {"status": "insufficient_history", "effective_from": "2026-09-01T00:00Z"},
+                                  {"status": "ready", "effective_from": "2026-09-01T00:00Z",
+                                   "timezone": "UTC", "rules": {}}])
+def test_hourly_calendar_fallback_requires_extra_hour_and_fresh_matching_download(cal):
+    f = with_evidence(cal, "1h", "2026-09-01T20:00Z", "2026-09-01T22:00Z")
+    assert not evaluate(f, "1h", "2026-09-01T21:59:59Z", 20).is_bar_complete
+    result = evaluate(f, "1h", "2026-09-01T22:00Z", 20)
+    assert result.is_bar_complete
+    assert result.completion_reason == "hourly_elapsed_fallback"
+    assert result.completion_boundary == "2026-09-01T21:00:00+00:00"
+    stale = with_evidence(cal, "1h", "2026-09-01T20:00Z", "2026-09-01T21:59:59Z")
+    assert evaluate(stale, "1h", "2026-09-01T22:00Z", 20).completion_reason == "awaiting_fresh_data"
+    assert not evaluate(with_evidence(cal, "1h", "2026-09-01T20:00Z"),
+                        "1h", "2026-09-01T23:00Z", 20).is_bar_complete
+    f.iloc[0, f.columns.get_loc("close")] = 100.5
+    assert not evaluate(f, "1h", "2026-09-01T22:00Z", 20).is_bar_complete
+
+
+@pytest.mark.parametrize("tf", ["4h", "1D", "1W"])
+def test_hourly_calendar_fallback_does_not_apply_to_other_timeframes(tf):
+    f = with_evidence(None, tf, "2026-09-01T20:00Z", "2026-09-10T22:00Z")
+    assert not evaluate(f, tf, "2026-09-10T22:00Z", 20).is_bar_complete
+
+
+def test_valid_calendar_uses_configured_delay_instead_of_hourly_fallback(tmp_path):
+    f = with_evidence(calendar(tmp_path), "1h", "2026-09-01T15:00Z", "2026-09-01T16:20Z")
+    assert not evaluate(f, "1h", "2026-09-01T16:19:59Z", 20).is_bar_complete
+    assert evaluate(f, "1h", "2026-09-01T16:20Z", 20).completion_reason == "session_boundary_delay"
+    # An available boundary with a longer configured delay must not be bypassed.
+    assert not evaluate(f, "1h", "2026-09-01T17:00Z", 120).is_bar_complete
+
+
 def test_normalized_daily_label_does_not_change_physical_boundary(tmp_path):
     f = with_evidence(calendar(tmp_path), "1D", "2026-09-01T09:00Z", "2026-09-01T16:05Z")
     f["source_timestamp"] = [f.index[0].isoformat()]
@@ -133,9 +193,13 @@ def test_weekly_close_uses_later_cached_successor(tf, opened, cutoff, successor,
         f.attrs["completion_context"]["raw_opens"].append(
             (pd.Timestamp(cutoff) + pd.Timedelta(days=3)).isoformat())
     result = evaluate(f, tf, cutoff)
-    assert bool(result.is_bar_complete) is complete
-    assert result.completion_reason == ("weekly_close_successor_confirmed" if complete else "awaiting_successor")
-    assert result.completion_boundary == ((pd.Timestamp(opened) + pd.Timedelta(hours=1)).isoformat() if complete else None)
+    elapsed = successor and tf in {"1h", "4h"} and pd.Timestamp(opened) + pd.Timedelta(hours=1 if tf == "1h" else 4) <= pd.Timestamp(cutoff)
+    assert bool(result.is_bar_complete) is (complete or elapsed)
+    reason = ("weekly_close_successor_confirmed" if complete else
+              "historical_intraday_elapsed_successor_confirmed" if elapsed else
+              "historical_boundary_unverified" if successor else "awaiting_successor")
+    assert result.completion_reason == reason
+    assert result.completion_boundary == ((pd.Timestamp(opened) + pd.Timedelta(hours=1 if tf == "1h" else 4)).isoformat() if complete or elapsed else None)
 
 
 def test_calendar_has_separate_weekends_and_no_historical_lookahead(tmp_path):
@@ -205,7 +269,7 @@ def test_exchange_timezone_initializes_sber_and_rebuilds_on_restart(tmp_path):
     ("RUS:SBER", "utc_calendar", None, "UTC"),
     ("RUS:SBER", "utc_calendar", "Europe/London", "Europe/London"),
     ("RUS:MX1!", None, None, "Europe/Moscow"),
-    ("NASDAQ:ABC", None, None, None),
+    ("NASDAQ:ABC", None, None, "UTC"),
 ])
 def test_calendar_timezone_precedence(tmp_path, asset, profile, override, expected):
     cfg = replace(make_settings(tmp_path),
@@ -282,10 +346,11 @@ def test_receipts_and_revisions_preserve_original_values(tmp_path):
     assert store.read(ASSET).attrs['receipts'][original.index[0].isoformat()]['ohlcv'][3] == 228850.
 
 
-def test_unknown_timezone_and_short_history_cannot_finalize_by_clock(tmp_path):
+def test_missing_timezone_defaults_to_utc_but_short_history_stays_unavailable(tmp_path):
     frames = native_frames()
     unknown = learn_calendar(ASSET, frames, make_settings(tmp_path), pd.Timestamp("2026-09-01T00:00Z"))
-    assert unknown["status"] == "insufficient_history"
+    assert unknown["timezone"] == "UTC"
+    assert unknown["status"] == "ready"
     short = {tf: f.loc[f.index >= "2026-08-25"] for tf, f in frames.items()}
     cal = learn_calendar(ASSET, short, configured(tmp_path), pd.Timestamp("2026-09-01T00:00Z"))
     assert cal["eligible_sessions"] < 30 and not cal["rules"]

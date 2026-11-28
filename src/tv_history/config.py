@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,12 +26,14 @@ class Settings:
     finalization_delay_by_asset: dict[str, int] | None = None
     calendar_sessions: int = 30
     calendar_lookback_days: int = 90
-    calendar_min_observations: int = 4
-    calendar_min_agreement: float = 0.9
+    calendar_min_observations: int = 2
     calendar_timezones: dict[str, str] | None = None
     calendar_boundary_overrides: dict | None = None
     calendar_timezones_by_exchange: dict[str, str] | None = None
     market_rules: dict | None = None
+    token_refresh_enabled: bool = False
+    token_refresh_interval_hours: float = 3
+    token_refresh_chrome: Path | None = None
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -39,6 +42,12 @@ def load_settings(path: str | Path | None = None) -> Settings:
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     storage = raw["storage"]
     provider = raw["provider"]
+    refresh = provider.get("token_refresh", {})
+    refresh_enabled = refresh.get("enabled", False)
+    refresh_hours = refresh.get("interval_hours", 3)
+    if (type(refresh_enabled) is not bool or type(refresh_hours) not in (int, float)
+            or not math.isfinite(refresh_hours) or not 0 < refresh_hours):
+        raise ValueError("provider.token_refresh requires a boolean enabled and positive interval_hours")
     market_rules = None
     if "market_rules" in raw:
         from .market_rules import parse_market_rules
@@ -74,9 +83,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
     calendar = raw.get("calendar", {})
     sessions = int(calendar.get("completed_sessions", 30))
     lookback = int(calendar.get("lookback_days", 90))
-    observations = int(calendar.get("min_observations", 4))
-    agreement = float(calendar.get("min_agreement", 0.9))
-    if min(sessions, lookback, observations) < 1 or not 0 < agreement <= 1:
+    observations = int(calendar.get("min_observations", 2))
+    if min(sessions, lookback, observations) < 1:
         raise ValueError("Invalid calendar evidence settings")
     timezones = asset_mapping(calendar.get("timezones", {}))
     exchange_timezones = {}
@@ -158,9 +166,11 @@ def load_settings(path: str | Path | None = None) -> Settings:
         calendar_sessions=sessions,
         calendar_lookback_days=lookback,
         calendar_min_observations=observations,
-        calendar_min_agreement=agreement,
         calendar_timezones=timezones,
         calendar_boundary_overrides=normalized_boundaries,
         calendar_timezones_by_exchange=exchange_timezones,
         market_rules=market_rules,
+        token_refresh_enabled=refresh_enabled,
+        token_refresh_interval_hours=refresh_hours,
+        token_refresh_chrome=Path(refresh["chrome_executable"]) if refresh.get("chrome_executable") else None,
     )

@@ -88,10 +88,57 @@ def completion_details(opened, duration, evaluated_at, delay):
                 reason = ("historical_week_close_successor_confirmed" if observed is not None
                           else "weekly_close_successor_confirmed")
                 boundary = close
-        records.append({"is_bar_complete": flag, "completion_reason": reason,
-                        "completion_boundary": boundary.isoformat() if boundary is not None else None})
-    return pd.DataFrame(records, index=opened.index,
-                        columns=["is_bar_complete", "completion_reason", "completion_boundary"]).astype({"is_bar_complete": bool})
+        evidence = context.get("historical_periods", {}).get(raw.tz_convert("UTC").isoformat())
+        used_evidence = None
+        if not flag and evidence and raw <= evaluated_at:
+            close = pd.Timestamp(evidence["boundary"])
+            successor = pd.Timestamp(evidence["successor"])
+            fingerprint = [float(row[k]) for k in ("open", "high", "low", "close", "volume")]
+            if (raw < close <= evaluated_at and close <= successor <= now
+                    and successor in all_raw_opens and evidence["ohlcv"] == fingerprint):
+                flag, reason, boundary = True, "historical_period_close_successor_confirmed", close
+                used_evidence = {k: v for k, v in evidence.items() if k != "ohlcv"}
+        successor_pos = all_raw_opens.searchsorted(raw, side="right")
+        successor = all_raw_opens[successor_pos] if successor_pos < len(all_raw_opens) else None
+        if (not flag and tf in {"1h", "4h"} and successor is not None
+                and successor <= now and raw + duration <= evaluated_at):
+            # A native intraday candle cannot extend beyond its full duration.
+            # No lower-timeframe reconstruction is needed to prove this upper
+            # bound has elapsed, even when its exact shortened close is unknown.
+            flag, reason, boundary = True, "historical_intraday_elapsed_successor_confirmed", raw + duration
+            used_evidence = {"basis": "native_duration_upper_bound", "timeframe": tf,
+                             "source_timestamp": raw.isoformat(), "successor": successor.isoformat(),
+                             "boundary": boundary.isoformat(), "observed_at": now.isoformat()}
+        if (not flag and successor is not None and successor <= now
+                and reason in {"awaiting_successor", "calendar_unavailable"}):
+            reason = "period_end_after_cutoff" if evidence and pd.Timestamp(evidence["boundary"]) > evaluated_at else "historical_boundary_unverified"
+        # When the calendar cannot supply a close, a native hourly bar's full
+        # duration plus one extra hour provides an independent fallback deadline.
+        # A usable calendar boundary keeps its configured delay instead.
+        if (not flag and tf == "1h" and boundary is None
+                and raw + pd.Timedelta(hours=2) <= evaluated_at):
+            boundary = raw + pd.Timedelta(hours=1)
+            receipt = receipts.get(raw.isoformat(), {})
+            started = receipt.get("request_started_at")
+            fingerprint = [float(row[k]) for k in ("open", "high", "low", "close", "volume")]
+            if (started and pd.Timestamp(started) >= boundary + pd.Timedelta(hours=1)
+                    and receipt.get("ohlcv") == fingerprint):
+                flag, reason = True, "hourly_elapsed_fallback"
+            else:
+                reason = "awaiting_fresh_data"
+        record = {"is_bar_complete": flag, "completion_reason": reason,
+                  "completion_boundary": boundary.isoformat() if boundary is not None else None}
+        if used_evidence:
+            record["completion_evidence"] = used_evidence
+        records.append(record)
+    details = pd.DataFrame(records, index=opened.index,
+                        columns=["is_bar_complete", "completion_reason", "completion_boundary"] +
+                        (["completion_evidence"] if any("completion_evidence" in r for r in records) else [])).astype({"is_bar_complete": bool})
+    # Preserve Python None across pandas versions, including string inference
+    # that otherwise turns missing boundaries into NaN for all consumers.
+    details["completion_boundary"] = pd.Series(
+        [record["completion_boundary"] for record in records], index=opened.index, dtype=object)
+    return details
 
 
 def calendar_metadata(source):

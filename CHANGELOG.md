@@ -3,6 +3,355 @@
 Meaningful changes to tv-history MCP, newest first. Entries describe implemented
 behavior; dates are work dates rather than published release versions.
 
+## 2026-11-22
+
+### Optional start timestamp for asset_bars
+
+- Previously only the end cutoff and backward count/session selection bounded
+  returned bars. Add optional `start_timestamp` as an inclusive lower bound on
+  bar opening times; count/session limits still apply. Omitting it preserves
+  existing behavior. Normalize offsets to UTC (naive times use UTC), reject
+  invalid starts or starts after the end cutoff, and return an empty list for
+  windows without bars. Rollover bounds remain separate.
+- Update the MCP tool documentation and README. Passed 92 automated bars,
+  server, rollover, provider-metadata and response tests, including lower-bound
+  selection, timezone equivalence, empty windows, validation before fetching,
+  and MCP schema/argument forwarding. `git diff --check` passed.
+- After restart, all 31 live HTTP MCP checks passed at `127.0.0.1:8010/mcp`:
+  optional schema exposure; inclusive and between-open bounds, timezone offsets,
+  retained count limits and empty windows across 1h/4h/1D/1W; session filtering;
+  and rejection of malformed, empty, NaT and reversed bounds. Responses were
+  strict JSON and text matched structured content. See the
+  [live report](data/investigations/start_timestamp_live_20261122.json) and
+  [check script](study/check_start_timestamp_live.py). No cache-copy checks
+  were performed. This filter does not fetch unlimited history.
+
+### Allow up to 5,000 bars in one asset_bars call
+
+- Raise the `count` cap from 1,000 to 5,000 so callers can request the full
+  available batch in one call. Update the tool documentation and README;
+  shorter history still returns fewer bars, and `sessions` retains precedence.
+  Provider download sizes and retry behavior are unchanged.
+- Passed 31 automated bars and server tests, including exact 1,001/5,000-bar
+  responses, rejection of 5,001 and short history.
+- After restart, live HTTP MCP advertised the new limit and returned exactly
+  5,000 BTC bars for 1h/4h/1D; smaller requests matched their tails. All four
+  timeframes rejected 5,001. Weekly requests accepted the new limit and returned
+  905 available rows, but duplicate historical weekly timestamps failed the
+  uniqueness check. This remains unresolved; the full live validation did not
+  pass. No cache-copy checks were performed. See the
+  [live report](data/investigations/asset_bars_5000_live_20261122.json) and
+  [check script](study/check_asset_bars_5000_live.py).
+
+### Return strict JSON for optional completion boundaries
+
+- Preserve unset `completion_boundary` values as Python `None` in the shared
+  completion table and normalize pandas missing values when serializing bars.
+  MCP now returns JSON `null` instead of leaking `NaN`; known ISO timestamps,
+  OHLCV, completion flags and reasons retain their existing values. No boundary
+  is inferred solely to fill the field, and stored history is unchanged.
+- MCP text serialization now uses `allow_nan=False`, rejecting nonfinite numbers
+  instead of emitting nonstandard JSON. Text and structured responses share the
+  normalized payload.
+- Passed 130 automated bars, response, calendar/finality, historical-week,
+  analysis, chart and server tests, including missing/mixed boundaries and strict
+  serialization. `git diff --check` passed. No cache-copy or live MCP validation
+  was performed; restart the running MCP process to load these changes. Consumers
+  should retain defensive normalization for older responses and saved evidence.
+- After the user's restart, live HTTP MCP validation passed the exact 240-bar
+  COMEX:GC1! rollover request and its raw-price counterpart: each returned 239
+  null boundaries, one ISO boundary and 240 complete bars. Text and structured
+  responses matched and passed strict JSON serialization and SHA-256 hashing;
+  rollover preserved timestamps and completion metadata. The dated weekly
+  session independently returned the observed November 13 22:00 UTC close.
+  See the [live report](data/investigations/completion_boundary_live_20261122.json)
+  and [check script](study/check_completion_boundary_live.py). This check did not
+  compare prices against the original DEV capture or repair cached data.
+
+## 2026-11-19
+
+### Default unconfigured calendar timezones to UTC
+
+- Resolve omitted timezones to UTC for unconfigured assets, exchange rules and
+  legacy configuration, replacing unavailable calendars caused solely by missing
+  timezone settings. Explicit timezone overrides retain precedence; invalid
+  explicit values remain rejected. Native timestamp labels/profiles are unchanged.
+- Startup's existing settings comparison detects the change from no timezone to
+  UTC and rebuilds affected calendars on restart. UTC calendars accept seasonal
+  schedule uncertainty instead of following the market's local daylight saving.
+- Passed 118 market-rule, calendar/finality, synchronization, trading-week,
+  session and metadata tests; `git diff --check` passed. A read-only
+  [TVC cache replay](data/investigations/default_utc_calendars_20261119.json)
+  built a ready US10Y calendar with 30 sessions; DXY and VIX still lack enough
+  qualifying session evidence (0 and 22 respectively). The replay did not rewrite
+  active calendars.
+- After the user restarted MCP, checked all 11 assets through live daily-session
+  queries. TVC startup records and saved calendars now use UTC; US10Y returns
+  weekday sessions 00:00–22:00 UTC with 30 eligible sessions. DXY/VIX remain
+  unavailable because of session evidence, rather than missing timezones.
+  Live SI/MX bars remain complete via `session_boundary_delay`. See the
+  [post-restart report](data/investigations/calendars_after_utc_restart_20261119.json).
+
+### Validate calendars after the user restarted MCP
+
+- Inspected all 11 registered calendars rebuilt at 01:43–01:44 Istanbul and
+  queried their daily sessions through the running HTTP MCP. Seven calendars
+  are ready with 30 eligible sessions; SI/MX now include Wednesday's closing-hour
+  rule. Saved startup settings use two observations without an agreement threshold.
+- Live SI/MX hourly queries both returned the November 18 20:00 UTC bar complete
+  with `session_boundary_delay` and a 21:00 UTC boundary. BTC has no physical
+  session breaks; TVC DXY/US10Y/VIX still lack configured timezones and usable
+  daily calendars. No configuration or calendar repairs were made in this check.
+  See the [live report](data/investigations/calendars_after_restart_20261119.json)
+  and [check script](study/check_calendars_after_restart.py).
+
+### Fall back to a one-hour post-close delay for native hourly bars
+
+- When no usable calendar boundary exists, native 1h bars can complete at source
+  opening + two hours, using a matching OHLCV download requested at or after
+  that deadline. Return `hourly_elapsed_fallback` and the nominal hourly close
+  as `completion_boundary`. This replaces indefinite successor waiting for these
+  fresh, elapsed bars; elapsed time alone still cannot complete stale cache data.
+- Available calendar boundaries retain their configured 20-minute delay. The
+  fallback does not apply to 4h/daily/weekly bars and has no background timer.
+- Passed 104 calendar/finality, bars, chart, analysis and server tests, including missing
+  calendars/rules, exact deadlines, stale receipts, changed OHLCV and calendar
+  precedence. `git diff --check` passed. No live MCP validation or restart;
+  restart to load the new logic.
+
+### Use a 20-minute boundary completion delay for every asset
+
+- Set the project-wide finalization delay to 20 minutes and remove exchange/asset
+  overrides, replacing the previous 5-minute default and 15-minute exceptions.
+  This affects boundary-based completion across all four native timeframes in
+  bars, charts and analysis. Successor confirmation, downloads and token renewal
+  keep their existing behavior; fresh post-delay target data is still required.
+- Passed 103 synchronization, calendar/finality, bars, chart and analysis tests,
+  including configured-delay resolution for existing and unlisted assets.
+  `git diff --check` passed. No live MCP run or restart was performed; restart
+  the running process to load the new delay.
+
+### Learn recurring session boundaries from two exact matches
+
+- Require two matching observations instead of four for all assets. Session
+  templates and native (close, next-opening) pairs now use the uniquely most
+  frequent qualifying pattern, replacing the 90% agreement and latest-sample
+  match requirements. Ties remain unavailable; combined patterns, the 30-date
+  candidate window, completion delays, fresh-download checks and runtime conflict
+  suspension remain in place. The shared weekly learner also uses the new minimum.
+- Remove `calendar.min_agreement` from active configuration and startup signatures;
+  older configuration entries are ignored. Restart MCP to rebuild saved calendars.
+- Passed 67 targeted calendar, synchronization and trading-week tests. A read-only
+  [cached-history replay](data/investigations/daily_completion_rules_after_20261119.txt)
+  restored SI/MX Wednesday closing rules and confirmed their November 18 20:00 UTC
+  bars at a 21:05 UTC cutoff using saved post-delay receipts. This is reconstructed
+  cache evidence, not proof of receipt availability at that historical cutoff.
+  No live MCP validation or restart was performed; active calendars were not changed.
+- Broader completion/metadata checks: 286 passed, one unrelated clock-dependent
+  historical-period test failed. Its supposed future successor is October 18,
+  now in the past; the unchanged intraday completion path accepts it. No test or
+  production changes were made for that separate issue. `git diff --check` passed.
+
+## 2026-11-17
+
+### Read the chart token from the secrets directory
+
+- Schedule renewal 15 minutes before the token's own expiry. Use the configured
+  three-hour interval for tokens with no expiry and for failed-attempt retries,
+  replacing the previous three-hour cap and five-minute retry. Failures keep
+  the token and print the next retry time in Istanbul. Passed 46 targeted tests,
+  including clock-driven retries. No live refresh was run for this change.
+- Log to stderr once when an existing `tvDatafeed` client picks up a replacement
+  token. Include the expiry in Istanbul time when available. Passed 31 targeted
+  tests, including exact console output and duplicate suppression. The running
+  HTTP process was not restarted to test the message live.
+- Migrate the active credential to `_secrets/tv_auth.json` with `token`,
+  `updated_at`, `expires_at`, and `updated_by`. Legacy text input remains
+  supported when the JSON file is absent.
+- Format both JSON timestamps as UTC whole seconds without a suffix. The
+  scheduler also accepts existing offset-bearing timestamps. Reformatted the
+  active file and passed 12 targeted tests without restarting the running MCP.
+- Enable three-hour refresh in the project configuration. While MCP is running,
+  the worker reuses the dedicated headless Chrome profile, refreshes ahead of
+  expiry, validates the MX feed, and atomically publishes the JSON record.
+  Failures keep the saved credential and retry in five minutes.
+- Passed 42 targeted tests. A live check used an isolated auth file and an
+  in-memory MCP session with a stubbed bar payload. Real Chrome capture and
+  TradingView metadata switched the same MCP session from 900 seconds of MX
+  delay to no numeric delay. The existing HTTP process was not restarted.
+
+- Load `_secrets/tv_token.txt` in place of the root-level `_token.txt`. Update
+  the study probes and ignore `_secrets/` in Git. Restart the MCP to use the new path.
+- Passed 23 provider and server tests. A fresh provider loaded the token from a
+  different working directory and resolved `RUS:MX1!` in a live TradingView lookup
+  with no numeric delay reported. The running MCP was not restarted or retested.
+- The provider now checks the file before TradingView requests in the same
+  process. A changed nonempty token is applied before the next download or
+  lookup and invalidates per-symbol feed metadata on demand. Missing or empty
+  files leave the current token in use. Scheduled writers can atomically replace
+  the file after preparing the replacement in the same directory.
+- Passed 39 targeted tests, including rotation and metadata invalidation. A
+  live provider check switched from anonymous MX data with a 900-second delay
+  to `RUS:MX1!` with no numeric delay using the same provider instance. The
+  running MCP was not restarted or retested.
+
+### Probe TradingView's official MCP
+
+- Add an interactive [OAuth and MX data probe](official_tv_mcp/README.md) for
+  TradingView's hosted MCP. It requests a small OHLCV sample and reports the
+  feed mode and token lifetime fields while keeping OAuth credentials in memory.
+- Verified live OAuth discovery and client registration. TradingView confirmed
+  browser sign-in and blocked consent because the account lacked an active paid
+  plan, so token issuance and the OHLCV response remain unverified.
+- Add a separate Chrome probe for the local MCP's chart token. It uses an
+  isolated persistent profile and validates one MX lookup without printing or
+  replacing the saved token. Synthetic checks covered valid, expired, anonymous,
+  and malformed frames. Live checks captured a token after interactive sign-in
+  and captured another on relaunch without sign-in. Both lookups resolved to
+  `RUS:MX1!` with no numeric delay reported.
+
+### Clean up Ctrl+C exit for streamable HTTP
+
+- Handle the `KeyboardInterrupt` that Uvicorn replays after shutdown at the
+  HTTP CLI boundary. The command now exits successfully without the previous
+  traceback after a normal Ctrl+C.
+- Verified with a Windows console Ctrl+C event against the running CLI on a
+  temporary port with an isolated empty cache. Uvicorn logged completed
+  shutdown, the command exited with code 0, and the port could be rebound.
+  This check did not exercise in-flight MCP requests.
+- All five server tests passed. The full suite had 634 passes and one
+  historical-period failure (`unobserved_successor`), reproduced in isolation.
+- The HTTP CLI now serves the existing FastMCP app with Uvicorn configured for
+  a five-second connection/request drain. On Windows it uses the selector
+  event loop to avoid Proactor socket cleanup failures that can stall shutdown.
+- In a live Windows check with an isolated cache, an MCP client initialized,
+  reset one event stream, and kept a second stream open during Ctrl+C. The
+  command exited with code 0 in under one second and released the port.
+  Uvicorn logged an incomplete response for the interrupted stream. This check
+  did not exercise the drain timeout or a blocking history request.
+- All six server tests passed with the updated launcher.
+
+## 2026-10-17
+
+### Verify completion fixes on the running MCP
+
+- All 37 live `asset_bars` checks at `127.0.0.1:8010/mcp` passed: the original
+  27 SI1/MX1 bars, four full-duration intraday cases, two weekly `4h` fallback
+  cases, one unverified boundary and three pre-close cutoffs. Returned OHLCV
+  matched the saved fixtures in every case; unverified/pre-close bars remained
+  incomplete with the expected reasons.
+- The listening process started at 23:10 local time, after the optimized source
+  files were updated at 23:04. This validates live completion behavior, not a
+  live cache hit-rate or latency benchmark. No service restart was performed
+  during validation. See [live evidence](data/investigations/completion_fix_live_20261017.json)
+  and `study/check_completion_fix_live.py`.
+
+### Reduce repeated historical completion work
+
+- Reuse up to 16 parsed price frames per storage instance, invalidating entries
+  on file size, nanosecond modification/change time or file identity changes.
+  Deletions evict entries; callers receive independent data/index copies and
+  current receipt metadata. Completion results are not cached.
+- Historical reconstruction now attempts hourly evidence once and lazily loads
+  `4h` fallback evidence only when needed. Completion rules, OHLCV and rollover
+  behavior are unchanged.
+- Four local warm-cache samples improved evidence preparation from 29–61 ms to
+  2–12 ms. Cold/evicted files still require parsing; this is not end-to-end MCP
+  latency. See [profile](data/investigations/historical_completion_profile_optimized_20261017.json).
+  Read-only [case validation](data/investigations/completion_blind_spots_optimized_20261017.json)
+  retained 96 intraday and two weekly completions, with 68 candidates unverified
+  and runtime-file hashes unchanged. No live calls or service restart performed.
+- All 634 automated tests passed, including cache reuse, caller isolation,
+  receipt refresh, rewrite/replacement/deletion invalidation, bounded eviction
+  and single-pass lazy fallback tests.
+
+### Measure historical completion overhead
+
+- Local profiling of four historical request cases measured median evidence
+  preparation at 29 ms for an intraday case and 53–61 ms for daily/weekly
+  fallback cases. Repeated CSV parsing dominates; hourly reconstruction itself
+  took under 1 ms in these samples. The fallback also repeats the failed hourly
+  reconstruction. No production behavior changed in this measurement.
+- Five measured warm repetitions per case after one warmup; excludes request
+  normalization, finality evaluation, transport and provider refresh. See
+  [profile](data/investigations/historical_completion_profile_20261017.json) and
+  `study/profile_historical_completion.py`. No live MCP calls or service restart.
+
+### Close remaining historical completion blind spots
+
+- Historical `1h`/`4h` tails with an observed native successor now complete
+  once their full duration has elapsed at the requested cutoff, even without
+  hourly history. Provenance identifies a conservative duration upper bound;
+  earlier shortened closes still require matching reconstructed evidence.
+- Narrowed intraday reconstruction coverage checks to the maximum period
+  extent. Daily/weekly reconstruction can fall back to matching bracketed `4h`
+  evidence, preserving coverage checks and rejecting overlap with the next
+  period. Missing boundary proof now reports `historical_boundary_unverified`
+  instead of misleadingly awaiting a successor already present in cache.
+- Read-only validation of the prior audit resolves all 96 confirmed intraday
+  false negatives and verifies two weekly candidates. The other 68 higher-period
+  candidates remain incomplete because boundary evidence is unverified. Runtime
+  file hashes are unchanged; OHLCV and rollover behavior are unchanged.
+  See [case validation](data/investigations/completion_blind_spots_fixed_20261017.json)
+  and [repeat scan](data/investigations/remaining_completion_risks_after_fix_20261017.json)
+  of 3,457 cutoffs across nine cached assets.
+- Validation: 626 automated tests passed, including all 166 prior audit cases,
+  pre-boundary cutoffs, absent/future successors and the original 27 regressions.
+  A subsequent focused run passed 170 tests, including an additional service
+  regression for public `4h` fallback provenance. All five synthetic blind-spot
+  probes now complete at their verified full duration.
+  These are automated and local-cache checks, not cache-copy or live MCP
+  validation. No service restart performed; running services must load this code.
+
+### Audit remaining historical completion risks
+
+- Read-only scan of registered caches evaluated 3,457 eligible historical tail
+  cutoffs (Monday samples since January 2025 and intraday gaps since July 2026).
+  Found 96 distinct 4h bars still incomplete after their nominal duration with
+  a cached native successor: MX1 26, SBER 36, SI1 17, VIX 17. All lack hourly
+  period history, showing the new reconstruction path is still too dependent
+  on lower-timeframe retention for full-duration intraday completion.
+- Found another 70 higher-period candidates blocked by hourly/native price
+  mismatch (SBER 31 daily/38 weekly, VIX one weekly). Observed hourly ends precede
+  the cutoffs, but ownership/period boundaries need independent verification;
+  these are not counted as proven false negatives. Synthetic 4h probes also
+  reproduce rejection for absent hourly successor evidence, out-of-period gaps
+  and hourly price revisions. No production logic changed in this audit.
+- Reports: [cache scan](data/investigations/remaining_completion_risks_20261017.json)
+  and [synthetic probes](data/investigations/completion_risk_probes_20261017.json).
+  Scripts are in `study/`; no live MCP validation or service restart performed.
+
+### Confirm historical native periods beyond the request cutoff
+
+- Extended retrospective completion to `1h`, `4h`, `1D` and `1W`, replacing
+  the previous hourly-week-tail-only exception for otherwise unconfirmed bars.
+  A full-cache native successor can now confirm a tail when bracketed hourly
+  price evidence establishes its period end at or before the requested cutoff.
+  Native source identity, not normalized display labels or fixed daily/weekly
+  durations, determines ownership; UTC comparisons preserve exchange/DST offsets.
+- Intraday evidence requires contiguous hourly prefixes and matching OHLC;
+  daily/weekly evidence matches O/H/L, allowing settlement-close and volume
+  differences. Native opens can precede the first hourly timestamp by at most
+  one hour, as observed in the MOEX audit. Missing successors, unknown coverage,
+  confirmed gaps and price contradictions do not authorize completion. Existing
+  fallback rules remain. Uncertain observed gaps are retained, not claimed to
+  prove complete exchange history.
+- Added `historical_period_close_successor_confirmed`, the resolved boundary,
+  and conditional `asset_bars.completion_evidence` containing source/successor
+  identity, hourly extent/count, matching basis, coverage and observation time.
+  Evidence is retrospective and does not establish original publication time.
+  OHLCV, normalized timestamps, returned price windows and rollover behavior
+  remain unchanged. Audit response hashes/times are retained in regression fixtures.
+- Validation: all 457 automated tests passed, including the 27 audited bars,
+  exact/pre-close cutoffs, missing/conflicting evidence, shortened 4h periods,
+  DST daily periods, timezone-equivalent source identities and response counts.
+  Read-only existing-cache checks also passed all 27 through `asset_bars`, with
+  identical audit OHLCV and unchanged runtime-file hashes. This was not a
+  cache-copy or live MCP run. See [validation evidence](data/investigations/context_completion_20261017.json)
+  and `study/validate_context_period_completion.py`.
+- No service restart, live service mutation or classification/return replay
+  performed. Running services still need to load the updated code.
+
 ## 2026-10-07
 
 ### Share observed historical week boundaries with completion

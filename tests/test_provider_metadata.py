@@ -1,6 +1,7 @@
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +73,58 @@ def test_per_ticker_concurrency_persistence_and_restart(tmp_path):
     restarted = HistorySynchronizer(cfg,provider,storage)
     assert restarted.get_provider_metadata('COMEX:GC1!')['delay_seconds'] == 600
     assert calls.count('COMEX:GC1!') == 2
+
+
+@pytest.mark.parametrize('expiry, suffix', [
+    (None, ''),
+    (datetime(2026, 11, 17, 17, 1, 31, tzinfo=timezone.utc),
+     ' Expires at 2026-11-17 20:01:31 Istanbul time.'),
+])
+def test_token_rotation_updates_provider_calls_and_cached_metadata(tmp_path, monkeypatch, capsys, expiry, suffix):
+    from tv_history import provider as provider_module
+    from tv_history import provider_client
+
+    token_file = tmp_path / 'tv_auth.json'
+    monkeypatch.setattr(provider_module, 'TOKEN_FILE', token_file)
+    monkeypatch.setattr(provider_module, 'token_expiry', lambda _: expiry)
+    client = SimpleNamespace(token='fallback')
+    monkeypatch.setattr(provider_client, 'UtcTvDatafeed', lambda **kwargs: client)
+    calls = []
+
+    def lookup(asset, token):
+        calls.append(token)
+        return {'resolved_symbol': asset, 'delay_seconds': 900 if token == 'first' else None,
+                'auth_token': True}
+
+    monkeypatch.setattr(adapter, 'collect_metadata', lookup)
+    cfg = make_settings(tmp_path)
+    provider = provider_module.TvDatafeedProvider(cfg)
+    sync = HistorySynchronizer(cfg, provider, CsvStorage(cfg))
+    asset = 'RUS:MX1!'
+
+    token_file.with_name('tv_token.txt').write_text('first', encoding='utf-8')
+    assert sync.get_provider_metadata(asset)['delay_seconds'] == 900
+    token_file.write_text('', encoding='utf-8')
+    assert sync.get_provider_metadata(asset)['delay_seconds'] == 900
+    assert calls == ['first']
+
+    replacement = tmp_path / 'replacement.txt'
+    replacement.write_text(json.dumps({'token': 'second'}), encoding='utf-8-sig')
+    replacement.replace(token_file)
+
+    def get_hist(**kwargs):
+        assert client.token == 'second'
+        raise RuntimeError('stop after verifying download token')
+
+    client.get_hist = get_hist
+    with pytest.raises(RuntimeError, match='stop after verifying download token'):
+        provider.get_history(asset, '1h', 1)
+    assert sync.get_provider_metadata(asset)['delay_seconds'] is None
+    assert sync.get_provider_metadata(asset)['delay_seconds'] is None
+    assert calls == ['first', 'second']
+    output = capsys.readouterr()
+    assert output.out == ''
+    assert output.err == f'[tv-history] TradingView token updated in tvDatafeed.{suffix}\n'
 
 
 def test_response_metadata(monkeypatch):

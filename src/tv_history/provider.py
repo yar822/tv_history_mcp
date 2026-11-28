@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import unicodedata
-from pathlib import Path
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from .config import Settings
+from .tv_auth import AUTH_FILE, read_token, token_expiry
+
+
+TOKEN_FILE = AUTH_FILE
 
 
 KNOWN_EXCHANGES = frozenset(
@@ -52,6 +57,7 @@ class TvDatafeedProvider:
     def __init__(self, settings: Settings):
         self.settings = settings
         self._client = None
+        self._token_revision = 0
         # tvDatafeed reuses one chart session and swaps its websocket on every
         # get_hist call, so concurrent calls interleave frames from different
         # assets and one request can be answered with another asset's bars.
@@ -59,19 +65,30 @@ class TvDatafeedProvider:
         self._download_lock = threading.Lock()
 
     def _get_client(self):
-        if self._client is None:
+        initial_load = self._client is None
+        if initial_load:
             from .provider_client import UtcTvDatafeed
 
             username = os.environ.get("TRADINGVIEW_USERNAME") or None
             password = os.environ.get("TRADINGVIEW_PASSWORD") or None
-            client = UtcTvDatafeed(username=username, password=password)
-            token_file = Path(__file__).resolve().parents[2] / "_token.txt"
-            if token_file.is_file():
-                token = token_file.read_text(encoding="utf-8-sig").strip()
-                if token:
-                    client.token = token
-            self._client = client
+            self._client = UtcTvDatafeed(username=username, password=password)
+        token = read_token(TOKEN_FILE)
+        if token and token != self._client.token:
+            self._client.token = token
+            self._token_revision += 1
+            if not initial_load:
+                expiry = token_expiry(token)
+                message = "[tv-history] TradingView token updated in tvDatafeed."
+                if expiry is not None:
+                    local_expiry = expiry.astimezone(ZoneInfo("Europe/Istanbul"))
+                    message += f" Expires at {local_expiry:%Y-%m-%d %H:%M:%S} Istanbul time."
+                print(message, file=sys.stderr, flush=True)
         return self._client
+
+    def token_revision(self) -> int:
+        with self._download_lock:
+            self._get_client()
+            return self._token_revision
 
     def get_history(self, asset: str, timeframe: str, n_bars: int) -> pd.DataFrame:
         from tvDatafeed import Interval
